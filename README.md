@@ -14,8 +14,14 @@
 │   │   ├── worker.py          后台进程入口，领取并执行队列中的计算任务
 │   │   ├── domain/            石材切片开放孔隙率外推的输入约束、算法和样本生成逻辑
 │   │   │   ├── contract.py    定义观测字段、取值范围和计算参数
-│   │   │   ├── algorithm.py   实现折外堆叠回归
+│   │   │   ├── algorithm.py   实现折外堆叠回归（支持只替换近邻参照片的候选库评分）
+│   │   │   ├── decision.py    3.5 MAE 门槛与交班结论
+│   │   │   ├── neighbor.py    近邻库门槛、两条漏报统计与 Pareto 淘汰选择
+│   │   │   ├── rack.py        去重槽位台账与确认顺序/幂等销单的纯内存桌面
+│   │   │   ├── catalog.py     确定性演示近邻库目录
+│   │   │   ├── library_switch.py  上述选择与桌面能力的统一门面
 │   │   │   └── fixture.py     生成演示用的合成观测数据
+│   │   ├── tests/             规则单测（pytest；DB 集成测试按需启用）
 │   │   ├── models/            读写 PostgreSQL 中的用户、数据集、任务和审计记录
 │   │   ├── routes/            提供登录、数据集导入、任务查询和结果审核接口
 │   │   ├── schemas/           校验数据集和计算任务的请求字段
@@ -68,6 +74,34 @@ curl --fail http://127.0.0.1:18262/api/auth/login \
 ## 下游接口
 
 批准后可从 `GET /api/runs/{id}/release/work-plan` 获取分流后的交班计划。下游可按 `mode=all|routine|review` 筛选，并以 `limit` 和 `offset` 分页。每次分页都返回发布批次 SHA-256。
+
+## 近邻库装库交接
+
+班次交接时，分析/审核员可从工程内登记的若干份**近邻库**（堆叠模型“近邻”基路线的参照片集合）中选一份装库；装库只替换堆叠模型的参照片，固定的同批留出片划分（`random_state=51`、25%）、线性基路线与堆叠元系数保持不变。规则全部落在 `backend/src/domain/neighbor.py` 与 `backend/src/domain/rack.py`，可脱离数据库单测：
+
+1. **门槛**：候选库在同批留出片上的 `holdout_mae` 必须 ≤ 原门槛 `3.5`（`decision.RULE`），否则不可装（`gate_not_met`）。
+2. **两条漏报账**（watch list 锚定**原库**的留出记录）：
+   - 饱水岗：实测孔隙率 ≥ `28%`（`PRIORITY_POROSITY`）的高孔隙片，候选结果不再带 `review` 标志即记一次 `saturation_misses`；
+   - 吸液岗：原两路（线性/近邻）分歧 ≥ `2.7`（`REPEAT_DISAGREEMENT`）的片，候选不再带 `review` 即记一次 `capillary_misses`。
+3. **淘汰较差库**：通过门槛的候选中，A 比 B 一边少漏且另一边不多漏（至少一维严格更优）时，B 被 Pareto 淘汰（`dominates`/`eliminate_dominated`）；剩余前沿按饱水漏报、吸液漏报、MAE、编码确定性排序选出唯一装库候选。
+4. **槽位与并发**：参照片按切片 ID 去重计位，多个库/未销单共用的同一片只占一位（`slot_reservations` 上 `COUNT(DISTINCT slice_id)`）。销单释放该单的预约；销单与装库的确认意图写入 `desk_events` 并取得单调 `confirmation_seq`，排空时在 `pg_advisory_xact_lock` 内严格按确认顺序应用；销单以订单状态 + 每单唯一关闭事件 + `Idempotency-Key` 保证重试不重复腾位。
+5. **未销单与回读**：装库成功后，仍打开且绑定其他库（通常是原库）的订单标记 `queued`，由 `POST /api/shift-orders/recompute` 或装库流程内联用原库参照片做离线复算；每个订单始终保存并回读它确认时所用的库（`GET /api/shift-orders/{id}` 的 `library` / `used_library_id`）。
+6. **都装不下就沿用原库**：确认顺序应用后若去重槽位超出 `desk_state.capacity`，装库事件记为 `skipped`（`reason=slot_capacity`），当前在用库不变。
+
+接口（均需登录；写操作允许 `analyst` 与 `reviewer`，读操作任意角色）：
+
+| 方法与路径 | 作用 |
+|---|---|
+| `GET /api/neighbor-libraries` / `POST /api/neighbor-libraries` | 列出 / 登记近邻库（JSON 观测行，≥5 片，`code` 唯一） |
+| `GET /api/neighbor-libraries/{id}` | 库详情、参照片与最近评估 |
+| `POST /api/shift-selection` | 对 `dataset_id` 跑门槛 + 两条漏报 + 淘汰，返回前沿与选中库 |
+| `GET /api/shift-desk` / `PUT /api/shift-desk/capacity` | 槽位台账、在用库、预约与最近确认事件；调整容量 |
+| `POST /api/shift-desk/install` | 校验选中规则并按确认顺序装库（支持 `Idempotency-Key`），随后复算未销单 |
+| `POST /api/shift-orders` / `GET /api/shift-orders` / `GET /api/shift-orders/{id}` | 开单（绑定当前或指定库）、列表、按单回读所用库 |
+| `POST /api/shift-orders/{id}/close` | 销单腾位；重复调用幂等回放 |
+| `POST /api/shift-orders/recompute` | 离线复算所有 `queued` 订单 |
+
+`SEED_DEMO=true` 时 `scripts/seed_demo.py` 会经 `scripts/seed_libraries.py` 写入确定性演示目录：原库 `a23-original`（135 片折内参考）、`a23-safety-core`（31 片高孔隙核心，评估为 MAE≈2.81、双漏报 0，淘汰其余普通库并被选中）、`a23-compact-45`、`a23-wide-110`、`a23-shared-every5`（与原库大量共用片）以及标签漂移、MAE≈6.67 过不了门槛的 `a23-archive-drift`。规则单测见 `backend/tests/test_neighbor_selection.py` 与 `backend/tests/test_rack_desk.py`；`tests/test_shift_integration_db.py` 在设置 `SHIFT_TEST_DATABASE_URL` 与 `DATABASE_URL` 时对真实 PostgreSQL 验证确认顺序排空。
 
 ## 观测与算法
 

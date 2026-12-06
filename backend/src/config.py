@@ -11,6 +11,7 @@ class Settings:
     token_seconds: int = int(os.getenv("TOKEN_SECONDS", "3600"))
     seed_demo: bool = os.getenv("SEED_DEMO", "").lower() == "true"
     demo_password: str = os.getenv("DEMO_PASSWORD", "")
+    slot_capacity: int = int(os.getenv("REFERENCE_SLOT_CAPACITY", "200"))
 
     def validate(self) -> None:
         if len(self.jwt_secret) < 32:
